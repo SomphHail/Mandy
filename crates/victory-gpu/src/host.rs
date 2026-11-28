@@ -37,14 +37,51 @@ pub(crate) fn texture_state(state: u32) -> u32 {
 /// ring of host descriptors is enough.
 const RTV_RING: u32 = 1024;
 
+/// The host's compute queue (`VICTORY_ASYNC_QUEUE=1`, `timeline`).
+pub(crate) struct ComputeQueue {
+    queue: ID3D12CommandQueue,
+    /// Signalled with a submission's number when it ends on this queue.
+    fence: ID3D12Fence,
+    /// Hand-offs within a submission: the direct queue signals `to_compute`
+    /// before the compute queue's part, the compute queue `to_direct` before
+    /// a direct part after it (their own counts, behind the submission lock).
+    to_compute: ID3D12Fence,
+    to_direct: ID3D12Fence,
+    handed: Mutex<[u64; 2]>,
+    /// Which queue each submission ended on (`timeline::Timeline`).
+    timeline: Mutex<timeline::Timeline>,
+}
+
+impl ComputeQueue {
+    fn new(device: &ID3D12Device) -> windows::core::Result<ComputeQueue> {
+        // SAFETY: plain object creation.
+        unsafe {
+            Ok(ComputeQueue {
+                queue: device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                    ..Default::default()
+                })?,
+                fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                to_compute: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                to_direct: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                handed: Mutex::new([0, 0]),
+                timeline: Mutex::default(),
+            })
+        }
+    }
+
+    fn timeline(&self) -> std::sync::MutexGuard<'_, timeline::Timeline> {
+        self.timeline.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
-    /// The compute queue the title's compute work goes to, and its fence
+    /// The compute queue the title's compute work goes to
     /// (`VICTORY_ASYNC_QUEUE=1`, being built: `timeline`): none otherwise.
-    #[allow(dead_code)]
-    compute: Option<(ID3D12CommandQueue, ID3D12Fence)>,
+    compute: Option<ComputeQueue>,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
     event: HANDLE,
@@ -1040,14 +1077,7 @@ fn create() -> anyhow::Result<Host> {
         // plan alone before (`two_queues`).
         let compute = (std::env::var("VICTORY_ASYNC_QUEUE").as_deref() == Ok("1")
             && std::env::var("VICTORY_ASYNC_QUEUE_BUILDING").as_deref() == Ok("1"))
-            .then(|| -> windows::core::Result<(ID3D12CommandQueue, ID3D12Fence)> {
-                let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                    Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
-                    ..Default::default()
-                })?;
-                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-                Ok((queue, fence))
-            })
+            .then(|| ComputeQueue::new(&device))
             .and_then(|made| match made {
                 Ok(made) => {
                     tracing::info!("a host compute queue for the title's compute work (VICTORY_ASYNC_QUEUE=1)");
@@ -3206,8 +3236,15 @@ static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atom
 /// `completed`: everything ahead of the first flight it has not run. A
 /// later flight never lands before an earlier one, and what follows a
 /// flight (its bottom-of-pipe writes, signals) never before the flight.
+#[cfg(test)]
 fn landable(line: &[Option<u64>], completed: u64) -> usize {
-    line.iter().position(|f| f.is_some_and(|f| f > completed)).unwrap_or(line.len())
+    landable_by(line, |f| f <= completed)
+}
+
+/// [`landable`] with `ran` saying whether a flight's number has run (on two
+/// host queues each on its own fence: `Host::reached`).
+fn landable_by(line: &[Option<u64>], ran: impl Fn(u64) -> bool) -> usize {
+    line.iter().position(|f| f.is_some_and(|f| !ran(f))).unwrap_or(line.len())
 }
 
 /// Whether declared ranges are read whole only once in so many submissions
@@ -4012,6 +4049,11 @@ pub(crate) fn tiles_mapped_on(queue: &ID3D12CommandQueue) {
     }
 }
 
+/// Two host queues per frame line (`timeline`): direct submissions that
+/// waited for the compute queue, submissions sent to the compute queue, and
+/// hand-offs between the queues within them.
+pub(crate) static ASYNC_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// Whether the title's compute lists are recorded into compute host lists
 /// (a host compute queue, `VICTORY_ASYNC_QUEUE=1`: `timeline`).
 pub(crate) fn compute_lists() -> bool {
@@ -4137,7 +4179,7 @@ fn late_helper() {
         #[cfg(feature = "diagnostics")]
         let _card = crate::timeline::card_wait(Some(target));
         // SAFETY: our fence and event.
-        unsafe { wait_host_fence(&host.fence, target, event, "late helper") };
+        unsafe { host.wait_through(target, event, "late helper") };
         {
             let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
             // Something newer went up meanwhile: the card is waited for
@@ -4266,9 +4308,8 @@ fn relay_worker() {
                         _ => None,
                     })
                     .collect();
-                // SAFETY: a plain query.
-                let completed = unsafe { host.fence.GetCompletedValue() };
-                let n = landable(&fences, completed);
+                // (Each flight on the fence of the queue it ended on.)
+                let n = landable_by(&fences, |f| host.reached(f));
                 if n == 0 {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or(0));
@@ -4295,7 +4336,7 @@ fn relay_worker() {
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
                 // SAFETY: the host's fence and this thread's event.
-                unsafe { wait_host_fence(&host.fence, target, event, "relay") };
+                unsafe { host.wait_through(target, event, "relay") };
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
         }
@@ -4863,6 +4904,133 @@ impl Host {
             return self.make_list(true);
         }
         self.new_list()
+    }
+
+    /// Whether submission `n` has run, on the queue it ended on (with one
+    /// queue: the host's fence at `n`).
+    fn reached(&self, n: u64) -> bool {
+        // SAFETY: plain queries.
+        let direct = unsafe { self.fence.GetCompletedValue() };
+        let Some(c) = &self.compute else {
+            // (As before: a lost device's completed value passes every number.)
+            return direct >= n;
+        };
+        let compute = unsafe { c.fence.GetCompletedValue() };
+        let mut timeline = c.timeline();
+        if compute != u64::MAX {
+            timeline.compute_done(compute);
+        }
+        let through = timeline.through(n);
+        (through.direct == 0 || fence_reached(direct, through.direct))
+            && (through.compute == 0 || fence_reached(compute, through.compute))
+    }
+
+    /// Waits until everything up to submission `n` has run, on both queues.
+    ///
+    /// # Safety
+    ///
+    /// `event` is the calling thread's own, never closed while it waits.
+    unsafe fn wait_through(&self, n: u64, event: HANDLE, context: &str) {
+        let Some(c) = &self.compute else {
+            // SAFETY: the caller's.
+            unsafe { wait_host_fence(&self.fence, n, event, context) };
+            return;
+        };
+        let through = c.timeline().through(n);
+        // SAFETY: the caller's.
+        unsafe {
+            if through.direct > 0 {
+                wait_host_fence(&self.fence, through.direct, event, context);
+            }
+            if through.compute > 0 {
+                wait_host_fence(&c.fence, through.compute, event, context);
+            }
+        }
+    }
+
+    /// Sends `lists` (in order) and signals `n` behind them, over both queues
+    /// (`timeline`): each run of the compute host lists among them (those of
+    /// `runs`) on the compute queue behind a hand-off from the direct queue,
+    /// each run of the others (preludes, lists of ours) on the direct queue,
+    /// behind a hand-off from the compute queue if one ran before it. `n` is
+    /// signalled on the fence of the queue the last run went to. Without a
+    /// compute queue or compute lists: all on the direct queue, as before.
+    ///
+    /// # Safety
+    ///
+    /// Closed lists, under the submission lock.
+    unsafe fn send_routed(&self, lists: &[Option<ID3D12CommandList>], runs: &[&HostList], n: u64) -> windows::core::Result<()> {
+        use windows::core::Interface;
+        let compute: std::collections::HashSet<usize> = runs
+            .iter()
+            .filter(|l| l.is_compute())
+            .filter_map(|l| l.list.cast::<ID3D12CommandList>().ok())
+            .map(|l| l.as_raw() as usize)
+            .collect();
+        let Some(c) = self.compute.as_ref().filter(|_| !compute.is_empty()) else {
+            // SAFETY: the caller's.
+            unsafe {
+                self.queue.ExecuteCommandLists(lists);
+                self.queue.Signal(&self.fence, n)?;
+            }
+            if let Some(c) = &self.compute {
+                c.timeline().sent(n, timeline::Queue::Direct);
+            }
+            return Ok(());
+        };
+        let is_compute = |l: &Option<ID3D12CommandList>| l.as_ref().is_some_and(|l| compute.contains(&(l.as_raw() as usize)));
+        let mut handed = c.handed.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut at, mut last_compute) = (0, false);
+        while at < lists.len() {
+            let kind = is_compute(&lists[at]);
+            let end = (at..lists.len()).find(|&i| is_compute(&lists[i]) != kind).unwrap_or(lists.len());
+            // SAFETY: the caller's; our queues and fences.
+            unsafe {
+                if kind {
+                    // Behind everything sent to the direct queue so far.
+                    handed[0] += 1;
+                    self.queue.Signal(&c.to_compute, handed[0])?;
+                    c.queue.Wait(&c.to_compute, handed[0])?;
+                    c.queue.ExecuteCommandLists(&lists[at..end]);
+                } else {
+                    if last_compute {
+                        handed[1] += 1;
+                        c.queue.Signal(&c.to_direct, handed[1])?;
+                        self.queue.Wait(&c.to_direct, handed[1])?;
+                    }
+                    self.queue.ExecuteCommandLists(&lists[at..end]);
+                }
+            }
+            ASYNC_STATS[2].fetch_add(1, Ordering::Relaxed);
+            last_compute = kind;
+            at = end;
+        }
+        drop(handed);
+        // SAFETY: our queues and fences.
+        unsafe {
+            if last_compute {
+                c.queue.Signal(&c.fence, n)?;
+            } else {
+                self.queue.Signal(&self.fence, n)?;
+            }
+        }
+        ASYNC_STATS[1].fetch_add(1, Ordering::Relaxed);
+        c.timeline().sent(n, if last_compute { timeline::Queue::Compute } else { timeline::Queue::Direct });
+        Ok(())
+    }
+
+    /// The direct queue waits, on the card, for the compute queue's last
+    /// submission (`timeline`) if it has not run.
+    fn direct_waits_for_compute(&self) {
+        let Some(c) = &self.compute else { return };
+        let last = c.timeline().last(timeline::Queue::Compute);
+        if last > 0 && !self.reached(last) {
+            // SAFETY: our queue and the compute queue's fence.
+            if let Err(e) = unsafe { self.queue.Wait(&c.fence, last) } {
+                fail(format_args!("the direct queue could not wait for the compute queue ({e})"));
+            }
+            ASYNC_STATS[0].fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
@@ -5664,6 +5832,9 @@ impl Host {
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                // (And behind the compute queue's flights, `timeline`: what
+                // they wrote is fetched too.)
+                self.direct_waits_for_compute();
                 self.queue.ExecuteCommandLists(&lists);
                 let after = *order;
                 drop(order);
@@ -5958,10 +6129,15 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
+                    // (Behind the compute queue's flights too, `timeline`.)
+                    self.direct_waits_for_compute();
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
+                    if let Some(c) = &self.compute {
+                        c.timeline().sent(*submitted, timeline::Queue::Direct);
+                    }
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
                     WaitForSingleObject(self.event, INFINITE);
@@ -6238,16 +6414,24 @@ impl Host {
                 // SAFETY: the fence and event are ours, under the
                 // submission lock; `submitted` is the last value signalled.
                 unsafe {
-                    match self.fence.SetEventOnCompletion(*submitted, self.event) {
-                        Ok(()) => {
-                            working(false);
-                            #[cfg(feature = "diagnostics")]
-                            let _card = crate::timeline::card_wait(Some(*submitted));
-                            WaitForSingleObject(self.event, INFINITE);
-                            stood(waiting);
-                            working(true);
+                    if self.compute.is_some() {
+                        // Both queues, each to its last number (`timeline`).
+                        working(false);
+                        self.wait_through(*submitted, self.event, "settle");
+                        stood(waiting);
+                        working(true);
+                    } else {
+                        match self.fence.SetEventOnCompletion(*submitted, self.event) {
+                            Ok(()) => {
+                                working(false);
+                                #[cfg(feature = "diagnostics")]
+                                let _card = crate::timeline::card_wait(Some(*submitted));
+                                WaitForSingleObject(self.event, INFINITE);
+                                stood(waiting);
+                                working(true);
+                            }
+                            Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
                         }
-                        Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
                     }
                 }
                 let gpu = waiting.elapsed();
@@ -6611,6 +6795,25 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
+        // Two host queues (`timeline`): where this submission goes and what
+        // it waits for on the other queue are decided before `card_before`,
+        // whose sends go to the direct queue ahead of its lists (the plan is
+        // told it has copies in the card's memory: a wait more, never one
+        // less). A submission of compute lists goes to the compute queue
+        // behind everything sent to the direct queue before it; a direct one
+        // waits for the compute queue where the plan says so.
+        let compute_route = self.compute.is_some() && runs.iter().any(|l| l.is_compute());
+        let mut probe = probe;
+        if self.compute.is_some() {
+            let placed = probe.take().map(|probe| {
+                let probe = if compute_route { probe.routed_compute() } else { probe };
+                two_queues::place(probe, this_submission, true, own.is_some(), runs.len(), FINISHED.load(Ordering::Acquire))
+            });
+            let wait = placed.is_none_or(|p| p.wait.is_some() || (p.engine == two_queues::Engine::Compute) != compute_route);
+            if !compute_route && wait {
+                self.direct_waits_for_compute();
+            }
+        }
         let card = self.card_before(&declared, &picked, flown);
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
@@ -6650,8 +6853,10 @@ impl Host {
         let sending = crate::timeline::ticks();
         if late {
             *submitted += 1;
-            // How long the title's submission is on the card, by its queue's kind.
-            if let Some((ahead, behind)) = card_time::around(&self.device, two_queues::title_kind()) {
+            // How long the title's submission is on the card, by its queue's kind
+            // (not around a submission of compute lists: its stamps are direct
+            // lists, and the one behind would hold the direct queue for it).
+            if let Some((ahead, behind)) = (!compute_route).then(|| card_time::around(&self.device, two_queues::title_kind())).flatten() {
                 lists.insert(0, Some(ahead));
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
@@ -6665,12 +6870,21 @@ impl Host {
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
+                if compute_route {
+                    // Over both queues (`timeline`); the parts' cuts go by the queues.
+                    self.send_routed(&lists, runs, *submitted)
+                } else {
+                    let mut from = 0;
+                    for to in cuts.into_iter().chain([lists.len()]) {
+                        self.queue.ExecuteCommandLists(&lists[from..to]);
+                        from = to;
+                    }
+                    let signalled = self.queue.Signal(&self.fence, *submitted);
+                    if let Some(c) = &self.compute {
+                        c.timeline().sent(*submitted, timeline::Queue::Direct);
+                    }
+                    signalled
                 }
-                self.queue.Signal(&self.fence, *submitted)
             };
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
@@ -6720,10 +6934,29 @@ impl Host {
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
+            // With compute lists (`timeline`): over both queues, then
+            // waited for on both.
+            if compute_route {
+                // SAFETY: closed lists; our queues, fences and event.
+                unsafe {
+                    if let Err(e) = self.send_routed(group, runs, *submitted) {
+                        fail(format_args!("a submission over both queues could not be sent ({e})"));
+                    }
+                    self.card_sent();
+                    working(false);
+                    self.wait_through(*submitted, self.event, "a submission over both queues");
+                    stood(started);
+                    working(true);
+                }
+                continue;
+            }
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 self.queue.ExecuteCommandLists(group);
                 self.card_sent();
+                if let Some(c) = &self.compute {
+                    c.timeline().sent(*submitted, timeline::Queue::Direct);
+                }
                 let waited = self
                     .queue
                     .Signal(&self.fence, *submitted)
@@ -7689,6 +7922,15 @@ impl HostList {
     fn twins_to_depth(&self) {
         const SHADER_RESOURCE: u32 = 0x40 | 0x80;
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        // A compute list (`timeline`) cannot copy a twin through a drawn pass:
+        // left out, said once (the two-queue plan counted none on the
+        // title's compute queues, run 2026-11-28 15:54).
+        if self.compute && !twins.is_empty() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!("a compute list with depth twins: their copy back to depth is left out (VICTORY_ASYNC_QUEUE)"));
+            twins.clear();
+            return;
+        }
         let written: Vec<_> = twins
             .values_mut()
             .filter(|u| u.behind[0] == Some(true) || u.late)
@@ -10292,6 +10534,12 @@ impl Meter {
                     lean::lean_line(frames);
                 }
                 let [kept, left] = [0, 1].map(|i| crate::list::SYNCS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                if compute_lists() {
+                    let [waits, sent, runs] = [0, 1, 2].map(|i| ASYNC_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                    tracing::info!(
+                        "two host queues per frame (VICTORY_ASYNC_QUEUE): {sent:.1} submissions with compute lists over both, in                          {runs:.1} runs of lists; {waits:.1} direct submissions waited for the compute queue (two-queue plan)"
+                    );
+                }
                 let c: Vec<f64> = crate::draw::BATCHES.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
                 tracing::info!(
                     "indirect clamps per frame (VICTORY_INDIRECT_BATCH): {:.0} records placed in an open batch, {:.0} batches opened                      (each a clamp pass with a full wait); what closed the one before: a draw whose programs can store {:.0}, a copy                      into a buffer {:.0}, dispatches before a draw {:.0}, a full table or one source too many {:.0}, another list or                      none open {:.0}; draws that store after which the batch was kept (VICTORY_INDIRECT_KEEP) {:.0}",

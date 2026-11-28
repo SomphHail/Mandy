@@ -347,6 +347,15 @@ pub(crate) struct Probe {
     tiles: u64,
 }
 
+impl Probe {
+    /// The submission goes to the compute queue whatever it holds (its
+    /// lists are compute lists, `timeline`): the plan places it there.
+    pub(crate) fn routed_compute(mut self) -> Probe {
+        self.holds &= !(STATE | TWINS);
+        self
+    }
+}
+
 /// Looks at the lists of a submission about to be prepared.
 pub(crate) fn probe(runs: &[&super::HostList]) -> Probe {
     let mut holds = 0;
@@ -392,7 +401,7 @@ const WAITS: usize = 12;
 
 /// Places a submission ([`Plan::place`]): `number` as in [`Ask::number`],
 /// `card` and `steps` as there, `lists` its host lists, `finished` as there.
-pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: usize, finished: u64) {
+pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: usize, finished: u64) -> Placed {
     let title = probe.title.map(|t| t.0);
     let ask = Ask {
         number,
@@ -435,6 +444,7 @@ pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: u
             STATS[COMPUTE_WAITS].fetch_add(1, Relaxed);
         }
     }
+    placed
 }
 
 /// For the frame-rate line.
