@@ -266,6 +266,17 @@ pub fn plan(asked: Graphics, hw: &Hardware) -> Plan {
     // title's shaders (97 ms: compute 49.5, mesh 36.7, run 2026-11-28 16:38).
     // A change of the translation: the next start translates every shader.
     set.push(("VICTORY_SHADER_OPT".into(), "4031".into()));
+    // From VIctory-NVIDIA (0721b910, ac24e23b), for runs with the title's
+    // structure builder off (all but Ultra, which turns both off itself):
+    // every ray-tracing node test a miss, without reading the unbuilt
+    // structures (their false hits lit vegetation purple on NVIDIA), and the
+    // compute passes that only feed ray tracing nothing uses skipped (its
+    // skinning for the structures, hair vertices, the screen probes' BVH
+    // traces, V-buffer ray tracing; raster and cloth skinning stay). The same
+    // skip of unused ray-tracing input passes measured 7.4-8.1 -> 12.2-13.6
+    // fps on an RTX 3060 in three A/B pairs (PR #399, release v0.5.6).
+    set.push(("VICTORY_BVH_MISS".into(), "1".into()));
+    set.push(("VICTORY_RT_SKIP_DEAD".into(), "1".into()));
     // Reverted (2026-11-28 21:40 run: a large visual bug, the player's
     // report): VICTORY_SYNC_QUIET (barriers left out where nothing stored, and
     // the clamp passes' full wait with it), VICTORY_INDIRECT_KEEP and its A/B
