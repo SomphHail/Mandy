@@ -4466,6 +4466,10 @@ pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
 mod card_time;
+/// One numbering of submissions over a direct and a compute host queue
+/// (`VICTORY_ASYNC_QUEUE=1`, being built).
+#[allow(dead_code)]
+pub(crate) mod timeline;
 /// Compares that read a declared range whole only once in a while, from
 /// ToLIManl/VIctory-Hydra (GPL-3.0-or-later, at 85e7e07d).
 pub(crate) mod lean;
