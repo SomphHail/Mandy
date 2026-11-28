@@ -41,6 +41,10 @@ pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
+    /// The compute queue the title's compute work goes to, and its fence
+    /// (`VICTORY_ASYNC_QUEUE=1`, being built: `timeline`): none otherwise.
+    #[allow(dead_code)]
+    compute: Option<(ID3D12CommandQueue, ID3D12Fence)>,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
     event: HANDLE,
@@ -1028,6 +1032,32 @@ fn create() -> anyhow::Result<Host> {
         let fence: ID3D12Fence = device
             .CreateFence(0, D3D12_FENCE_FLAG_NONE)
             .context("CreateFence")?;
+        // The compute queue of `VICTORY_ASYNC_QUEUE=1` (`timeline`), made
+        // with the direct one; nothing goes to it yet.
+        // Also `VICTORY_ASYNC_QUEUE_BUILDING=1` until the routing of compute
+        // submissions to it is built: compute host lists sent to the direct
+        // queue would lose the device, and `VICTORY_ASYNC_QUEUE=1` meant the
+        // plan alone before (`two_queues`).
+        let compute = (std::env::var("VICTORY_ASYNC_QUEUE").as_deref() == Ok("1")
+            && std::env::var("VICTORY_ASYNC_QUEUE_BUILDING").as_deref() == Ok("1"))
+            .then(|| -> windows::core::Result<(ID3D12CommandQueue, ID3D12Fence)> {
+                let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                    ..Default::default()
+                })?;
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                Ok((queue, fence))
+            })
+            .and_then(|made| match made {
+                Ok(made) => {
+                    tracing::info!("a host compute queue for the title's compute work (VICTORY_ASYNC_QUEUE=1)");
+                    Some(made)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "no host compute queue (VICTORY_ASYNC_QUEUE=1): one queue, as before");
+                    None
+                }
+            });
         let event = CreateEventW(None, false, false, None).context("CreateEventW")?;
         let rtvs: ID3D12DescriptorHeap = device
             .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -1054,6 +1084,7 @@ fn create() -> anyhow::Result<Host> {
             device,
             queue,
             fence,
+            compute,
             submitted: Mutex::new(0),
             event,
             rtvs,
@@ -1397,6 +1428,9 @@ pub(crate) struct HostList {
     left_open: [std::sync::atomic::AtomicU64; 2],
     /// Its open block of stamps where its pipelines change (`card_profile`).
     profile: Mutex<card_profile::Open>,
+    /// A compute list (`Host::new_list_for`, `VICTORY_ASYNC_QUEUE=1`): what
+    /// it records is legal on a compute queue.
+    compute: bool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -1517,6 +1551,16 @@ pub(crate) static ALLOCATOR_TRIMS: [std::sync::atomic::AtomicU64; 2] = [const { 
 /// (the new one needs no reset). To be called only where the allocator's
 /// last commands have run. Without the switch: nothing, false.
 fn allocator_refresh(allocator: &mut ID3D12CommandAllocator, made: &mut u64, count: &std::sync::atomic::AtomicU64) -> bool {
+    allocator_refresh_of(allocator, made, count, D3D12_COMMAND_LIST_TYPE_DIRECT)
+}
+
+/// [`allocator_refresh`] of an allocator of list type `kind`.
+fn allocator_refresh_of(
+    allocator: &mut ID3D12CommandAllocator,
+    made: &mut u64,
+    count: &std::sync::atomic::AtomicU64,
+    kind: D3D12_COMMAND_LIST_TYPE,
+) -> bool {
     let Some(secs) = allocator_trim() else {
         return false;
     };
@@ -1529,7 +1573,7 @@ fn allocator_refresh(allocator: &mut ID3D12CommandAllocator, made: &mut u64, cou
     };
     // SAFETY: plain object creation.
     let fresh: windows::core::Result<ID3D12CommandAllocator> =
-        unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
+        unsafe { host.device.CreateCommandAllocator(kind) };
     match fresh {
         Ok(fresh) => {
             retire(std::mem::replace(allocator, fresh));
@@ -3968,6 +4012,12 @@ pub(crate) fn tiles_mapped_on(queue: &ID3D12CommandQueue) {
     }
 }
 
+/// Whether the title's compute lists are recorded into compute host lists
+/// (a host compute queue, `VICTORY_ASYNC_QUEUE=1`: `timeline`).
+pub(crate) fn compute_lists() -> bool {
+    host().is_some_and(|h| h.compute.is_some())
+}
+
 /// Settles the flights in the air, if any ([`Host::settle`]), for reason
 /// `why` (one of the `WHY_` places). Not from inside a submission.
 pub(crate) fn settle_now(why: usize) {
@@ -4803,12 +4853,24 @@ impl Host {
     }
 
     /// A new list, open for recording.
+    /// A host list for the title's list of kind `kind` (its list type: 0
+    /// direct, 2 compute, 3 copy): a compute list for its compute queues'
+    /// lists when the host has a compute queue (`VICTORY_ASYNC_QUEUE=1`,
+    /// `timeline`), else a direct one as [`Host::new_list`].
+    pub(crate) fn new_list_for(&self, kind: u32) -> windows::core::Result<HostList> {
+        if kind == two_queues::COMPUTE && self.compute.is_some() {
+            LISTS[0].fetch_add(1, Ordering::Relaxed);
+            return self.make_list(true);
+        }
+        self.new_list()
+    }
+
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
-        let list = self.make_list();
+        let list = self.make_list(false);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -4850,18 +4912,12 @@ impl Host {
         }
     }
 
-    fn make_list(&self) -> windows::core::Result<HostList> {
+    fn make_list(&self, compute: bool) -> windows::core::Result<HostList> {
+        let kind = if compute { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
         // SAFETY: plain object creation.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
-                None,
-            )?;
+            let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind)?;
+            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, kind, &allocator, None)?;
             let prelude = Mutex::new(None);
             if !lazy_prelude() {
                 *prelude.lock().unwrap_or_else(|e| e.into_inner()) = self.make_prelude().map(|p| (p, now_ms()));
@@ -4913,6 +4969,7 @@ impl Host {
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
                 profile: Mutex::default(),
+                compute,
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -7332,7 +7389,7 @@ impl HostList {
             // skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0.)
             let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
             let (allocator, made) = &mut *allocator;
-            let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
+            let fresh = allocator_refresh_of(allocator, made, &ALLOCATOR_TRIMS[0], self.list_type());
             // SAFETY: the list is not executing; a fresh allocator is new
             // and empty.
             let reset = unsafe {
@@ -7407,6 +7464,30 @@ impl HostList {
 
     /// Whether any deferred steps or texture state transitions have been
     /// recorded into this list since creation or its last [`HostList::reset`].
+    /// Whether it is a compute list (`Host::new_list_for`).
+    pub(crate) fn is_compute(&self) -> bool {
+        self.compute
+    }
+
+    /// Its list type.
+    fn list_type(&self) -> D3D12_COMMAND_LIST_TYPE {
+        if self.compute { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT }
+    }
+
+    /// `state` as this list may name it: in a compute list only the states a
+    /// compute list may (`two_queues::COMPUTE_STATES`): the pixel shader's
+    /// read becomes the other shaders' read; another drawing state becomes
+    /// common, which its submission's prelude (a direct list) leaves it in.
+    pub(crate) fn legal_here(&self, state: u32) -> u32 {
+        if !self.compute {
+            return state;
+        }
+        const PIXEL_READ: u32 = 0x80;
+        const NON_PIXEL_READ: u32 = 0x40;
+        let read = if state & PIXEL_READ != 0 { NON_PIXEL_READ } else { 0 };
+        (state & two_queues::COMPUTE_STATES) | read
+    }
+
     pub(crate) fn has_recorded_work(&self) -> bool {
         !self.deferred().copies.is_empty()
             || !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
@@ -7425,7 +7506,7 @@ impl HostList {
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
-        let wanted = legal_for(copy.flags(), wanted);
+        let wanted = self.legal_here(legal_for(copy.flags(), wanted));
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -7449,7 +7530,7 @@ impl HostList {
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
-        let wanted = legal_for(copy.flags(), wanted);
+        let wanted = self.legal_here(legal_for(copy.flags(), wanted));
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {

@@ -166,6 +166,16 @@ static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// As [`BACKS`], lists of ours whose host list is a compute list
+/// (`crate::host::Host::new_list_for`): only for the title's compute lists.
+static COMPUTE_BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// The pool a list of ours goes back to: by its host list's type.
+fn backs_for(back: usize) -> &'static Mutex<Vec<usize>> {
+    // SAFETY: a list of ours, alive.
+    let compute = unsafe { (*(back as *const List)).host.as_ref() }.is_some_and(crate::host::HostList::is_compute);
+    if compute { &COMPUTE_BACKS } else { &BACKS }
+}
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
 /// recordings let go of in the middle.
@@ -272,7 +282,7 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            held(backs_for(inner.back)).push(inner.back);
         }
     }
 }
@@ -289,7 +299,9 @@ fn give_back(streams: Vec<Vec<u64>>) {
 
 /// A list of ours, closed.
 fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
+    // (A compute host list for the title's compute lists, `VICTORY_ASYNC_QUEUE=1`.)
+    let pool = if kind == crate::host::two_queues::COMPUTE && crate::host::compute_lists() { &COMPUTE_BACKS } else { &BACKS };
+    if let Some(back) = held(pool).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
