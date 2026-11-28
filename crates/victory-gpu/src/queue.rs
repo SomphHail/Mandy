@@ -1044,6 +1044,7 @@ extern "system" fn present(
         called.end();
         #[cfg(feature = "diagnostics")]
         frame_ends();
+        ab_turn();
         return S_OK;
     }
     #[cfg(windows)]
@@ -1088,6 +1089,8 @@ extern "system" fn present(
     called.end();
     #[cfg(all(windows, feature = "diagnostics"))]
     frame_ends();
+    #[cfg(windows)]
+    ab_turn();
     S_OK
 }
 
@@ -1096,8 +1099,16 @@ extern "system" fn present(
 fn frame_ends() {
     crate::timeline::presented();
     crate::faultbook::frame();
-    crate::ab::presented(|switch, was, will| {
-        if switch == "VICTORY_ASYNC_SUBMIT" && was && !will {
+}
+
+/// The title's present is over: the next A/B turn, if one is due
+/// (`VICTORY_AB`, `crate::ab`; in every build).
+#[cfg(windows)]
+fn ab_turn() {
+    crate::ab::presented(|_switch, _was, _will| {
+        // (Leaving the asynchronous submission line is diagnostics' alone.)
+        #[cfg(feature = "diagnostics")]
+        if _switch == "VICTORY_ASYNC_SUBMIT" && _was && !_will {
             behind::leave();
         }
     });

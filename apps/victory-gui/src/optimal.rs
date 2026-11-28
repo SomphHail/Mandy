@@ -253,7 +253,6 @@ pub fn plan(asked: Graphics, hw: &Hardware) -> Plan {
     set.push(("VICTORY_CARD_PROFILE".into(), "2".into()));
     // A pipeline sync whose global UAV barrier orders nothing (nothing since
     // the last one stored) is left out: the card no longer drains for it.
-    set.push(("VICTORY_SYNC_QUIET".into(), "1".into()));
     // Console wave64 compute programs on NVIDIA's 32-lane waves: the exact
     // local-waves form first, where it needs fewer group barriers between
     // the halves of a wave (compute took 54.8 ms of the card a world frame,
@@ -267,6 +266,12 @@ pub fn plan(asked: Graphics, hw: &Hardware) -> Plan {
     // title's shaders (97 ms: compute 49.5, mesh 36.7, run 2026-11-28 16:38).
     // A change of the translation: the next start translates every shader.
     set.push(("VICTORY_SHADER_OPT".into(), "4031".into()));
+    // Reverted (2026-11-28 21:40 run: a large visual bug, the player's
+    // report): VICTORY_SYNC_QUIET (barriers left out where nothing stored, and
+    // the clamp passes' full wait with it), VICTORY_INDIRECT_KEEP and its A/B
+    // turns, VICTORY_MESH_LANES, VICTORY_SHADER_LOOP_LIMIT=16384 and VRS 2x2
+    // all came in that run; none goes back in until a run shows which one did
+    // it (each alone, by `VICTORY_AB` turns).
     // VIctory-Hydra's lean compares (`host/lean.rs`) at its Max-FPS value: a
     // declared range read whole by the card's compare once in 60 submissions,
     // its pieces found changed lately between.
@@ -277,7 +282,10 @@ pub fn plan(asked: Graphics, hw: &Hardware) -> Plan {
     // through views picked from the heap). Every new batch is a clamp pass with
     // a full wait on the card; about 6,000 indirect executions a world frame,
     // the card 100% busy at 16-20 us a pipeline change (run 2026-11-28 17:12).
-    set.push(("VICTORY_INDIRECT_KEEP".into(), "1".into()));
+    // Measured within the run: the rule above off and on in turns of 20
+    // seconds (`victory-gpu`'s `ab`, now in release builds too), each turn's
+    // frame times and draws logged at its end ("A/B phase ... bits"), so one
+    // run compares it in the same places.
     // Two translator changes on trial (one preload for both): mesh programs
     // declare no more vertices and primitives than they have lanes (slots
     // past the lanes are never written, yet each is culled and reserved in
@@ -286,8 +294,6 @@ pub fn plan(asked: Graphics, hw: &Hardware) -> Plan {
     // fed zeros by a view not mirrored yet runs to the limit in every lane;
     // if a compute program's time falls, that is what held it). The profile
     // against run 2026-11-28 17:12's tells which programs changed.
-    set.push(("VICTORY_MESH_LANES".into(), "1".into()));
-    set.push(("VICTORY_SHADER_LOOP_LIMIT".into(), "16384".into()));
     //
     // The title engine's own quality settings, as ToLIManl/VIctory-Hydra's
     // Stage 14 "Max-FPS" preset sets them (`victory-loader`'s `engine`): the
@@ -309,7 +315,6 @@ pub fn plan(asked: Graphics, hw: &Hardware) -> Plan {
         // programs' work; shadows, depth-only and small passes stay 1x1. Mesh
         // and vertex draws with their pixel programs held the card about 50
         // ms a world frame (run 2026-11-28 17:12).
-        ("VICTORY_VRS", "2x2"),
     ];
     if graphics == Graphics::Performance {
         set.extend(engine.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));

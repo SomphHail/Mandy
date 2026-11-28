@@ -475,7 +475,8 @@ pub(crate) static BATCHES_KEPT: AtomicU64 = AtomicU64::new(0);
 /// `VICTORY_INDIRECT_KEEP=1`: see [`State::drew`].
 fn indirect_keep() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_KEEP").is_some_and(|v| v == "1"))
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_KEEP").is_some_and(|v| v == "1"));
+    crate::ab::pick("VICTORY_INDIRECT_KEEP").unwrap_or(on)
 }
 const CLOSED_DREW: usize = 2;
 const CLOSED_COPIED: usize = 3;
@@ -5239,7 +5240,8 @@ impl State {
     /// 14:32). The first sync of each list is kept.
     pub(crate) fn sync_needed(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let on = *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_QUIET").is_some_and(|v| v == "1"));
+        let on = crate::ab::pick("VICTORY_SYNC_QUIET")
+            .unwrap_or_else(|| *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_QUIET").is_some_and(|v| v == "1")));
         let needed = !on || !self.quiet;
         self.quiet = true;
         needed

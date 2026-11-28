@@ -15,7 +15,6 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
-#[cfg(windows)]
 mod ahead;
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -91,7 +90,10 @@ pub mod signature;
 #[cfg(windows)]
 pub mod streamline;
 mod switch;
-#[cfg(all(windows, feature = "diagnostics"))]
+// In release builds too (2026-11-28): one run measures a switch both ways in
+// the same places (runs differ in scenes; the same build made 8.9 and 9.3 fps
+// in the world median on two runs).
+#[cfg(windows)]
 mod ab;
 #[cfg(windows)]
 mod tdr;
