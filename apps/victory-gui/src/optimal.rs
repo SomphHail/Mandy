@@ -447,6 +447,9 @@ VICTORY_FULLSCREEN=1
         // The player's target: 4K drawn at 1440p (DLSS Quality), ray tracing on.
         assert!(ultra.args.windows(2).any(|w| w == ["-Res", "4k"]));
         assert!(ultra.args.windows(2).any(|w| w == ["-Dlss", "quality"]));
+        // On the card's ray-tracing hardware (VIctory-NVIDIA #3706).
+        assert!(ultra.set.iter().any(|(k, v)| k == "VICTORY_HW_RT" && v == "1"));
+        assert!(plan(Graphics::Auto, &hw).unset.iter().any(|k| k == "VICTORY_HW_RT"));
         let file = apply("# Saved by the F1 menu\r\nVICTORY_FPS_LINE=0\r\nVICTORY_AMBIENT_SPECULAR=\r\n", &ultra);
         assert!(file.contains("VICTORY_FPS_LINE=0\r\n") && file.contains("VICTORY_BVH_BUILDER=1"));
         assert!(!file.contains("VICTORY_AMBIENT_SPECULAR"), "not the F1 menu's any more");
