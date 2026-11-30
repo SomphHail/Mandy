@@ -341,14 +341,15 @@ pub fn plan(asked: Graphics, hw: &Hardware) -> Plan {
     }
     if graphics == Graphics::Ultra {
         set.push((RAY_TRACING.into(), "1".into()));
-        // Mandy's native ray tracing, step 1 (`victory-gpu`'s `rt_native`):
-        // the title's bottom-level structures built on the card's RT hardware
-        // too. Work more until step 2 traces against them; on in Ultra to
-        // show they build, and what they cost.
-        set.push(("VICTORY_RT_NATIVE".into(), "1".into()));
+        // The card's own ray-tracing hardware (VIctory-NVIDIA #3706, by dyshay
+        // after Leslie-d-a and dakisback2): DXR 1.1 structures in place of the
+        // title's builder programs, traversal loops lifted to RayQuery. On an
+        // RTX 4090, Series X 1440p: 46 ms a frame against 70 for the builder
+        // and the software walk.
+        set.push(("VICTORY_HW_RT".into(), "1".into()));
     } else {
         unset.push(RAY_TRACING.into());
-        unset.push("VICTORY_RT_NATIVE".into());
+        unset.push("VICTORY_HW_RT".into());
     }
     Plan { graphics, args, set, unset }
 }
