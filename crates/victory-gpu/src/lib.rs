@@ -47,6 +47,9 @@ pub mod device;
 mod draw;
 #[cfg(windows)]
 pub mod dxr;
+/// Mandy's native ray tracing on the host's RT hardware (`VICTORY_RT_NATIVE`).
+#[cfg(windows)]
+pub(crate) mod rt_native;
 pub mod dxgi;
 #[cfg(windows)]
 mod external;

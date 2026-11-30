@@ -341,8 +341,14 @@ pub fn plan(asked: Graphics, hw: &Hardware) -> Plan {
     }
     if graphics == Graphics::Ultra {
         set.push((RAY_TRACING.into(), "1".into()));
+        // Mandy's native ray tracing, step 1 (`victory-gpu`'s `rt_native`):
+        // the title's bottom-level structures built on the card's RT hardware
+        // too. Work more until step 2 traces against them; on in Ultra to
+        // show they build, and what they cost.
+        set.push(("VICTORY_RT_NATIVE".into(), "1".into()));
     } else {
         unset.push(RAY_TRACING.into());
+        unset.push("VICTORY_RT_NATIVE".into());
     }
     Plan { graphics, args, set, unset }
 }

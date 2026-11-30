@@ -1121,6 +1121,7 @@ fn card_clock_line(frames: f64, ms: f64) {
         // SAFETY: a live queue.
         let frequency = unsafe { host.queue.GetTimestampFrequency() }.unwrap_or(1);
         card_profile::line(frames, frequency);
+        crate::rt_native::line(frames);
         if let Some([(send_ms, sends), (compare_ms, checks), (direct_ms, directs), (compute_ms, computes), (copy_ms, copies)]) =
             card_time::per_frame(frames, frequency)
         {
@@ -6365,6 +6366,8 @@ mod upq;
 #[cfg(feature = "diagnostics")]
 mod stamps;
 /// How long lists are on the card, by kind (`VICTORY_CARD_TIME`), from Mandy.
+/// (Its timing of our own card lists is not hooked into this base yet.)
+#[allow(dead_code)]
 mod card_time;
 /// The card's time by the title's pipelines (`VICTORY_CARD_PROFILE`), from Mandy.
 pub(crate) mod card_profile;

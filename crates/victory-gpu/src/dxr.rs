@@ -120,7 +120,7 @@ impl BuildDesc {
         })
     }
 
-    fn plausible(&self) -> bool {
+    pub(crate) fn plausible(&self) -> bool {
         let address = |a: u64| a != 0 && a < 1 << 40 && a.is_multiple_of(256);
         address(self.dest)
             && self.inputs.flags < 0x100
@@ -198,7 +198,7 @@ impl Geometry {
 }
 
 impl Element {
-    fn parse(bytes: &[u8]) -> Option<Self> {
+    pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < ELEMENT_BYTES {
             return None;
         }
@@ -211,7 +211,7 @@ impl Element {
 }
 
 /// `len` bytes of committed title CPU memory at `at`, if it can be read.
-fn title_bytes(at: u64, len: usize) -> Option<Vec<u8>> {
+pub(crate) fn title_bytes(at: u64, len: usize) -> Option<Vec<u8>> {
     if at == 0 || len == 0 || !crate::texture::committed(at as *const u8, len) {
         return None;
     }
@@ -221,7 +221,7 @@ fn title_bytes(at: u64, len: usize) -> Option<Vec<u8>> {
 }
 
 /// The geometry descs of bottom-level `inputs`, all or none.
-fn geometries(inputs: &Inputs) -> Option<Vec<Geometry>> {
+pub(crate) fn geometries(inputs: &Inputs) -> Option<Vec<Geometry>> {
     if inputs.top {
         return Some(Vec::new());
     }
@@ -434,6 +434,10 @@ extern "system" fn batched(this: *mut c_void, list: *mut c_void, n: u32, descs: 
         let real: extern "system" fn(*mut c_void, *mut c_void, u32, *const c_void) = unsafe { std::mem::transmute(real) };
         real(this, list, n, descs);
     }
+    // Mandy's native ray tracing (`crate::rt_native`, VICTORY_RT_NATIVE=1):
+    // the same bottom-level structures built on the host's own RT hardware.
+    #[cfg(windows)]
+    crate::rt_native::batched(list.cast_const().cast(), n, descs as u64);
     // The builder may have recorded a size while it ran; the title needs
     // ours when it reads the slot.
     for (slot, size) in answered {
