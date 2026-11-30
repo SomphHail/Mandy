@@ -237,6 +237,14 @@ pub fn plan(asked: Graphics, hw: &Hardware) -> Plan {
     args.push("-FrameGen".into());
     let mut set: Vec<(String, String)> = HYDRA_SET.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
     let mut unset: Vec<String> = MENU_CHOICES.iter().map(|k| (*k).to_owned()).collect();
+    // VIctory-NVIDIA runs its pipeline workers below every title thread by
+    // default; Hydra's set put them level with it, and on an RTX 3060 with a
+    // 6-core Ryzen 5 5600X a backlog of 3,900 pipelines made in the world
+    // (the hardware ray-tracing shaders, first run) held the frame at 0.4-0.6
+    // fps, the list calls' translation at about 200 us a call against 3.5
+    // (runs 2026-11-30 16:33, 16:42). Their default again.
+    set.retain(|(k, _)| k != "VICTORY_PIPELINE_LOWEST");
+    unset.push("VICTORY_PIPELINE_LOWEST".into());
     unset.extend(IN_PLACE.iter().map(|(k, _)| (*k).to_owned()));
     if hw.threads > 0 && hw.threads <= 12 {
         set.extend(crate::settings::SIX_CORES.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));
@@ -447,6 +455,8 @@ VICTORY_FULLSCREEN=1
         // The player's target: 4K drawn at 1440p (DLSS Quality), ray tracing on.
         assert!(ultra.args.windows(2).any(|w| w == ["-Res", "4k"]));
         assert!(ultra.args.windows(2).any(|w| w == ["-Dlss", "quality"]));
+        // Pipeline workers below the title's threads (their default).
+        assert!(!p_auto_sets_lowest(&hw));
         // On the card's ray-tracing hardware (VIctory-NVIDIA #3706).
         assert!(ultra.set.iter().any(|(k, v)| k == "VICTORY_HW_RT" && v == "1"));
         assert!(plan(Graphics::Auto, &hw).unset.iter().any(|k| k == "VICTORY_HW_RT"));
@@ -456,6 +466,10 @@ VICTORY_FULLSCREEN=1
         let back = apply(&file, &plan(Graphics::Quality, &hw));
         assert!(!back.contains("VICTORY_BVH_BUILDER") && back.contains("VICTORY_FPS_LINE=0"));
         assert_eq!(back.matches("VICTORY_THIN_THREADS").count(), 1);
+    }
+
+    fn p_auto_sets_lowest(hw: &Hardware) -> bool {
+        plan(Graphics::Auto, hw).set.iter().any(|(k, _)| k == "VICTORY_PIPELINE_LOWEST")
     }
 
     #[test]
