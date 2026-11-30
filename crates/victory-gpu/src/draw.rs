@@ -2727,6 +2727,7 @@ impl State {
         if self.host_pipeline != p.pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
+            list.profile_mark(&p.name, &p.pso);
             self.host_pipeline = p.pso.as_raw() as usize;
             if p.mesh {
                 list.mesh_bound();
@@ -4759,7 +4760,13 @@ impl State {
         }
         note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
         // SAFETY: an open list with everything set.
+        list.profile_draw(self.host_pipeline);
+        // SAFETY: as above.
         unsafe { list.list.Dispatch(x, y, z) };
+        list.profile_draw(0);
+        if crate::host::card_profile::on() {
+            crate::host::card_profile::dispatched(self.host_pipeline as u64, u64::from(x) * u64::from(y) * u64::from(z));
+        }
         if crate::barstat::on() {
             let access = self.barstat_access(p, true);
             self.bar.dispatch(access, false);
@@ -5443,7 +5450,10 @@ impl State {
                         list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, _total, &self.user);
                     }
                     // SAFETY: an open list with the pipeline bound and a grid within host limits.
+                    list.profile_draw(self.host_pipeline);
+                    // SAFETY: as above.
                     unsafe { l6.DispatchMesh(x, y, z) };
+                    list.profile_draw(0);
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     self.finish_depth_writes(list);
@@ -6112,10 +6122,13 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
+            list.profile_draw(self.host_pipeline);
+            // SAFETY: as above.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            list.profile_draw(0);
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -6302,10 +6315,13 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             // SAFETY: an open list with everything set.
+            list.profile_draw(self.host_pipeline);
+            // SAFETY: as above.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            list.profile_draw(0);
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             self.finish_depth_writes(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -6805,6 +6821,8 @@ impl State {
                 }
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
+                list.profile_draw(self.host_pipeline);
+                // SAFETY: as below.
                 unsafe {
                     list.list.ExecuteIndirect(
                         signature,
@@ -6815,6 +6833,7 @@ impl State {
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
                 };
+                list.profile_draw(0);
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }

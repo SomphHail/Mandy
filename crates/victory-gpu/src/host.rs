@@ -1117,6 +1117,18 @@ fn card_clock_watch(clock: &'static CardClock) {
 /// frame's time.
 fn card_clock_line(frames: f64, ms: f64) {
     gaps::report();
+    if let Some(host) = host() {
+        // SAFETY: a live queue.
+        let frequency = unsafe { host.queue.GetTimestampFrequency() }.unwrap_or(1);
+        card_profile::line(frames, frequency);
+        if let Some([(send_ms, sends), (compare_ms, checks), (direct_ms, directs), (compute_ms, computes), (copy_ms, copies)]) =
+            card_time::per_frame(frames, frequency)
+        {
+            tracing::info!(
+                "on the card per frame (VICTORY_CARD_TIME): our lists {send_ms:.2}+{compare_ms:.2} ms in {sends:.1}+{checks:.1}; the title's                  submissions from its direct queue {direct_ms:.1} ms in {directs:.1}, from its compute queues {compute_ms:.1} ms in                  {computes:.1}, from its copy queues {copy_ms:.1} ms in {copies:.1}"
+            );
+        }
+    }
     let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
@@ -1904,6 +1916,8 @@ pub(crate) struct HostList {
     /// ([`HostList::leave_open`]): that reset finds nothing to undo. The
     /// list's title calls and epoch then, each plus one (0: not left open).
     left_open: [std::sync::atomic::AtomicU64; 2],
+    /// Its open block of stamps (`card_profile`).
+    profile: Mutex<card_profile::Open>,
     /// A mesh pipeline is bound on the list ([`HostList::leave_mesh`]).
     mesh_bound: std::sync::atomic::AtomicBool,
     /// The times the rest pipeline was bound in place of a mesh pipeline
@@ -6350,6 +6364,10 @@ mod uav_pool;
 mod upq;
 #[cfg(feature = "diagnostics")]
 mod stamps;
+/// How long lists are on the card, by kind (`VICTORY_CARD_TIME`), from Mandy.
+mod card_time;
+/// The card's time by the title's pipelines (`VICTORY_CARD_PROFILE`), from Mandy.
+pub(crate) mod card_profile;
 #[cfg(feature = "diagnostics")]
 pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
 
@@ -6797,6 +6815,7 @@ impl Host {
                 upscale: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+                profile: Mutex::default(),
                 mesh_bound: std::sync::atomic::AtomicBool::new(false),
                 rests: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
@@ -9163,6 +9182,12 @@ impl Host {
         let sending = crate::timeline::ticks();
         if late {
             *submitted += 1;
+            // How long the title's submission is on the card, by its queue's kind (`card_time`).
+            if let Some((ahead, behind)) = card_time::around(&self.device, two_queues::title_kind()) {
+                lists.insert(0, Some(ahead));
+                lists.push(Some(behind));
+                firsts.iter_mut().for_each(|first| *first += 1);
+            }
             #[cfg(feature = "diagnostics")]
             if let Some([front, behind]) = self.span_lists(*submitted) {
                 lists.insert(0, Some(front));
@@ -9787,6 +9812,32 @@ impl HostList {
         }
     }
 
+    /// The host pipeline `pso` (the title's `name`) is set from here on
+    /// (`card_profile`, mode 1; mode 2 names it only).
+    pub(crate) fn profile_mark(&self, name: &str, pso: &ID3D12PipelineState) {
+        match card_profile::mode() {
+            1 => {
+                let Some(host) = host() else { return };
+                let mut open = self.profile.lock().unwrap_or_else(|e| e.into_inner());
+                card_profile::mark(&host.device, &self.list, &mut open, pso.as_raw() as u64, name);
+            }
+            2 => card_profile::name(pso.as_raw() as u64, name),
+            _ => {}
+        }
+    }
+
+    /// `VICTORY_CARD_PROFILE=2`: right before a draw or dispatch with the host
+    /// pipeline `pso` (its raw pointer), and with 0 right after it.
+    pub(crate) fn profile_draw(&self, pso: usize) {
+        if card_profile::mode() != 2 {
+            return;
+        }
+        let Some(host) = host() else { return };
+        let key = if pso == 0 { card_profile::BETWEEN } else { pso as u64 };
+        let mut open = self.profile.lock().unwrap_or_else(|e| e.into_inner());
+        card_profile::mark(&host.device, &self.list, &mut open, key, "");
+    }
+
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
         self.left_open[0].store(0, Ordering::Release);
@@ -9824,6 +9875,9 @@ impl HostList {
             }
         }
         // SAFETY: our list.
+        if card_profile::on() {
+            card_profile::close(&self.list, &mut self.profile.lock().unwrap_or_else(|e| e.into_inner()));
+        }
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
@@ -9961,6 +10015,7 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        card_profile::forget(&mut self.profile.lock().unwrap_or_else(|e| e.into_inner()));
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
